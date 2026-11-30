@@ -86,7 +86,13 @@ keeps straight pillars, since the format cannot hold the bend; look at the grid 
 `--vtk-write-mech-grid` instead.
 
 Padding cells, and box cells outside the flow grid, take YMODULE and PRATIO from the
-nearest box cell and carry no load. The outer boundary takes `mech_grid_bc` (default
+nearest box cell and carry no pressure load. In a thermal run with heat-loss columns
+(`--heat-loss-faces`, or `--flux-boundary-temperature=column` for the sector's USEFLUX
+faces), a cell that lies behind a column's face takes the column's mean temperature
+change over its extent along the face's normal, with the boundary cell's thermal
+expansion and its own stiffness, as thermal load; cells beyond an edge or a corner of
+the flow grid take none. `--mech-heat-loss-temperature=false` turns this off. The mechanics
+grid's VTK shows these temperatures. The outer boundary takes `mech_grid_bc` (default
 `roller_free_top`).
 
 | spec | mechanics grid |

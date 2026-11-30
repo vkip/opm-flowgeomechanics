@@ -1031,6 +1031,7 @@ namespace Opm{
                 pratio = &pratioDeck;
             }
             this->geoMechModel_.setMaterial(this->ymodule_, this->pratio_, ymodule, pratio);
+            this->geoMechModel_.setColumnTemperature(Parameters::Get<Parameters::MechHeatLossTemperature>());
             this->geoMechModel_.updatePotentialForces();//Neede only of output
         }
 
@@ -1454,7 +1455,8 @@ namespace Opm{
                 map.restrict(s0[c], s0m[c]);
             }
             // Outside the flow cells the state is the initial one: pressure and temperature
-            // follow the depth trend of the flow cells' initial values.
+            // follow the depth trend of the flow cells' initial values, the temperature
+            // changed by the heat-loss column a cell lies behind.
             const auto trend = [&](const std::vector<double>& v) {
                 double sz = 0, sv = 0, szz = 0, szv = 0;
                 for (std::size_t f = 0; f < nf; ++f) {
@@ -1470,6 +1472,7 @@ namespace Opm{
             const auto& lin = geoMechModel_.mechCellLinStress();
             const auto& eps = geoMechModel_.mechCellStrain();
             const auto& load = geoMechModel_.mechLoad();
+            const auto& columnDeltaT = geoMechModel_.mechColumnDeltaT();
             const Dune::CartesianIndexMapper<Dune::CpGrid> mapper(ctx->grid());
             const auto rows = [](std::vector<double>& out, std::size_t m, const Dune::FieldVector<double,6>& s) {
                 const double t[9] = {s[0], s[5], s[4], s[5], s[1], s[3], s[4], s[3], s[2]};
@@ -1504,6 +1507,9 @@ namespace Opm{
                 rows(strain, m, eps[m]);
                 pres[m] = has ? mech[P][m] : pa + pb*z;
                 temp[m] = has ? mech[T][m] : ta + tb*z;
+                if (!has && m < columnDeltaT.size()) {
+                    temp[m] += columnDeltaT[m];
+                }
                 sw[m] = mech[SW][m]; so[m] = mech[SO][m]; sg[m] = mech[SG][m];
                 poro[m] = mech[PORO][m];
                 dp[m] = has ? mech[P][m] - mech[P0][m] : 0.0;

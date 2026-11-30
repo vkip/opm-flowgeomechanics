@@ -41,6 +41,8 @@
 #include <dune/common/timer.hh>
 
 #include <algorithm>
+#include <opm/geomech/MechColumnTemperature.hpp>
+
 #include <limits>
 #include <array>
 #include <cmath>
@@ -528,8 +530,20 @@ namespace Opm{
                 mechMap_.restrict(mechPotentialForce_, mechPotentialForceMech_);
                 // Restriction only reaches cells whose flow children are local.
                 mechCtx_->communicate(mechPotentialForceMech_);
+                if (relative_solve) {
+                    this->addColumnThermalLoad_();
+                }
             }
         }
+
+        //! Whether mechanics cells outside the flow grid take their temperature
+        //! from the flow run's heat-loss columns.
+        void setColumnTemperature(const bool on) { columnTemperatureOn_ = on; }
+
+        //! Temperature change of each mechanics cell from the heat-loss columns:
+        //! zero for cells with flow cells, or behind no column; empty without
+        //! columns.
+        const std::vector<double>& mechColumnDeltaT() const { return mechColumnDeltaT_; }
 
         //! The load the mechanics solver assembles: flow cells when the grids
         //! are the same, mechanics cells otherwise.
@@ -1264,6 +1278,130 @@ namespace Opm{
         std::unique_ptr<Opm::Elasticity::MechLinearSolver<Grid>> mechLinSolver_;
         const MechGridContext* mechCtx_{nullptr};
         FractureMechHost<TypeTag> fracHost_{simulator_};
+
+        // Thermal load of the mechanics cells outside the flow grid, from the
+        // heat-loss columns: the cells beyond the flow grid's boundary faces
+        // are in the rock the columns stand for.
+        bool columnTemperatureOn_{true};
+        bool columnsMapped_{false};
+        std::size_t columnRevision_{std::numeric_limits<std::size_t>::max()};
+        std::vector<MechColumnTemperature::Column> columns_;
+        MechColumnTemperature columnMap_;
+        std::vector<double> mechColumnDeltaT_;
+
+        //! Every rank's columns, in rank order.
+        template <class Problem>
+        void gatherColumns_(const Problem& problem)
+        {
+            std::vector<double> local;
+            for (const auto& p : problem.heatLossColumnProfiles()) {
+                local.insert(local.end(), p.centre.begin(), p.centre.end());
+                local.insert(local.end(), p.normal.begin(), p.normal.end());
+                local.push_back(p.area);
+                local.push_back(problem.thermExr(p.cell));
+                local.push_back(static_cast<double>(p.distance.size()));
+                local.insert(local.end(), p.distance.begin(), p.distance.end());
+                local.insert(local.end(), p.deltaT.begin(), p.deltaT.end());
+            }
+            const auto& comm = simulator_.gridView().comm();
+            const int size = static_cast<int>(local.size());
+            std::vector<int> sizes(comm.size()), offsets(comm.size(), 0);
+            comm.allgather(&size, 1, sizes.data());
+            for (int r = 1; r < comm.size(); ++r) {
+                offsets[r] = offsets[r - 1] + sizes[r - 1];
+            }
+            std::vector<double> all(offsets.back() + sizes.back());
+            comm.allgatherv(local.data(), size, all.data(), sizes.data(), offsets.data());
+
+            columns_.clear();
+            for (std::size_t i = 0; i < all.size();) {
+                auto& c = columns_.emplace_back();
+                std::copy_n(all.begin() + i, 3, c.centre.begin());
+                std::copy_n(all.begin() + i + 3, 3, c.normal.begin());
+                c.area = all[i + 6];
+                c.expansion = all[i + 7];
+                const auto n = static_cast<std::size_t>(all[i + 8]);
+                i += 9;
+                c.distance.assign(all.begin() + i, all.begin() + i + n);
+                c.deltaT.assign(all.begin() + i + n, all.begin() + i + 2*n);
+                i += 2*n;
+            }
+        }
+
+        //! Add alpha E / (1 - 2 nu) dT, the boundary cell's thermal expansion
+        //! with the mechanics cell's own stiffness, to the load of every
+        //! mechanics cell outside the flow grid that lies behind a column.
+        void addColumnThermalLoad_()
+        {
+            if constexpr (getPropValue<TypeTag, Properties::EnableEnergy>()) {
+                const auto& problem = simulator_.problem();
+                if constexpr (requires { problem.heatLossColumnProfiles(); problem.thermExr(0u); }) {
+                    if (!columnTemperatureOn_ || (mechCtx_ == nullptr)) {
+                        return;
+                    }
+                    const auto& comm = simulator_.gridView().comm();
+                    const std::size_t revision = comm.max(problem.heatLossColumnsRevision());
+                    if (revision != columnRevision_) {
+                        columnRevision_ = revision;
+                        this->gatherColumns_(problem);
+                        if (columns_.empty()) {
+                            return;
+                        }
+                        const auto& gv = mechCtx_->grid().leafGridView();
+                        const std::size_t nm = gv.size(0);
+                        if (!columnsMapped_) {
+                            constexpr std::size_t cornersPerCell = 8;
+                            std::vector<std::array<double, 3>> centres(nm);
+                            std::vector<std::array<double, 3>> corners(cornersPerCell*nm);
+                            std::vector<char> wanted(nm, 0);
+                            for (const auto& e : elements(gv)) {
+                                const std::size_t m = gv.indexSet().index(e);
+                                const auto& geo = e.geometry();
+                                const auto x = geo.center();
+                                centres[m] = {x[0], x[1], x[2]};
+                                for (int i = 0; i < std::min<int>(geo.corners(), cornersPerCell); ++i) {
+                                    const auto c = geo.corner(i);
+                                    corners[cornersPerCell*m + i] = {c[0], c[1], c[2]};
+                                }
+                                wanted[m] = !mechMap_.hasFlowCells(m);
+                            }
+                            columnMap_.map(centres, corners, cornersPerCell, wanted, columns_);
+                            columnsMapped_ = true;
+
+                            std::size_t behind = 0, outside = 0;
+                            for (const auto& e : elements(gv, Dune::Partitions::interior)) {
+                                const std::size_t m = gv.indexSet().index(e);
+                                outside += wanted[m];
+                                behind += (columnMap_.column(m) >= 0);
+                            }
+                            behind = comm.sum(behind);
+                            outside = comm.sum(outside);
+                            if (comm.rank() == 0) {
+                                OpmLog::info(fmt::format("Mechanics grid: {} of the {} cells outside the flow grid "
+                                                         "take their temperature from the heat-loss columns behind "
+                                                         "{} faces", behind, outside, columns_.size()));
+                            }
+                        }
+                        mechColumnDeltaT_.assign(nm, 0.0);
+                        for (std::size_t m = 0; m < nm; ++m) {
+                            mechColumnDeltaT_[m] = columnMap_.deltaT(m, columns_);
+                        }
+                    }
+                    if (mechColumnDeltaT_.empty()) {
+                        return;
+                    }
+                    for (std::size_t m = 0; m < mechColumnDeltaT_.size(); ++m) {
+                        const int k = columnMap_.column(m);
+                        if ((k < 0) || (mechColumnDeltaT_[m] == 0.0) || !(ymoduleMech_[m] > 0.0)) {
+                            continue;
+                        }
+                        const double nu = pratioMech_[m];
+                        mechPotentialForceMech_[m] += columns_[k].expansion * ymoduleMech_[m]
+                            / (1.0 - 2.0*nu) * mechColumnDeltaT_[m];
+                    }
+                }
+            }
+        }
     };
 }
 

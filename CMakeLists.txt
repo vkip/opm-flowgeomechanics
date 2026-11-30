@@ -670,6 +670,11 @@ target_link_libraries(test_mech_side_direction PRIVATE opmflowgeomechanics)
 add_test(NAME Unit.MechSideDirection COMMAND $<TARGET_FILE:test_mech_side_direction>)
 set_tests_properties(Unit.MechSideDirection PROPERTIES TIMEOUT 30 LABELS "physics;unit")
 
+add_executable(test_mech_column_temperature tests/test_mech_column_temperature.cpp)
+target_link_libraries(test_mech_column_temperature PRIVATE opmflowgeomechanics)
+add_test(NAME Unit.MechColumnTemperature COMMAND $<TARGET_FILE:test_mech_column_temperature>)
+set_tests_properties(Unit.MechColumnTemperature PROPERTIES TIMEOUT 30 LABELS "physics;unit")
+
 add_executable(test_fracture_jacobian_fd tests/test_fracture_jacobian_fd.cpp)
 target_link_libraries(test_fracture_jacobian_fd PRIVATE opmflowgeomechanics)
 add_test(NAME Unit.FractureJacobianFD COMMAND $<TARGET_FILE:test_fracture_jacobian_fd>)
