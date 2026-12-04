@@ -1145,8 +1145,8 @@ private:
     template <class FluidSystem, class Simulator>
     void updateInjectedPhase(const Simulator& simulator);
     // solver.fracture_fluid_mobility: whether fracture flow, well-to-fracture flow and
-    // cake resistance use the injected fluid's 1/mu (kr = 1) instead of the legacy
-    // reservoir mobilities
+    // cake resistance use the injected fluid's 1/mu (kr = 1, the default) instead of the
+    // legacy reservoir mobilities
     bool useInjectedFluidMobility() const;
     double fractureFlowMobility(std::size_t cell) const;
 

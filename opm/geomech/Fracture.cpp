@@ -2471,21 +2471,25 @@ Fracture::leakoffDistanceFactor() const
     return prm_.get<double>("solver.leakoff_distance_factor", factor);
 }
 
-// The legacy fracture flow model takes the mobility inside the fracture, across the
-// well-to-fracture connection and through the filter cake from the reservoir (summed
-// phase mobilities resp. the well cell's water mobility). That is only meaningful for
-// water injection; for gas and oil injectors the fracture is filled with the injected
-// fluid at kr = 1, so the default there is its 1/mu.
+// The fracture is filled with the injected fluid at kr = 1, so by default the mobility
+// inside the fracture, across the well-to-fracture connection and through the filter
+// cake is that fluid's 1/mu. "legacy" takes it from the reservoir instead (the host
+// cells' summed phase mobilities resp. the well cell's mobility of the injected phase),
+// which reflects the host cell's saturations rather than the fluid in the fracture.
+// "legacy_for_water" is the former default: legacy for water injectors only.
 bool
 Fracture::useInjectedFluidMobility() const
 {
     const std::string mode = prm_.get<std::string>("solver.fracture_fluid_mobility",
-                                                   injectsWater() ? "legacy" : "injected_fluid");
+                                                   "injected_fluid");
     if (mode == "legacy") {
         return false;
     }
     if (mode == "injected_fluid") {
         return true;
+    }
+    if (mode == "legacy_for_water") {
+        return !injectsWater();
     }
     OPM_THROW(std::runtime_error, "Unknown solver.fracture_fluid_mobility: " + mode);
 }

@@ -66,6 +66,7 @@ const char* standardFractureParamJson()
         "solver": {
             "verbosity": "2",
             "method": "if_propagate_trimesh",
+            "fracture_fluid_mobility": "legacy_for_water",
             "target_cellcount": "300",
             "cellcount_threshold": "300",
             "numcell_threshold": "100000",
@@ -200,6 +201,7 @@ const char* sequentialImplicitFractureParamJson()
         "solver": {
             "__doc": "Fracture inner-solver + outer-coupling options (read from fractureparam.solver). See fracture_settings_REFERENCE.md",
             "method": "if_propagate_trimesh",
+            "fracture_fluid_mobility": "legacy_for_water",
             "__1_propagation_growth": "--- fracture grid growth / trimesh propagation (KEEP fidelity here) ---",
             "area_change_fac": 1.2,
             "dt_limit": 10,
@@ -340,8 +342,15 @@ bool isBuiltinFractureParamAlias(const std::string& filename)
 
 Opm::PropertyTree builtinFractureParam(const std::string& filename)
 {
-    if (filename == "standard" || filename == "standard_legacy") {
+    if (filename == "standard_legacy") {
         return Opm::PropertyTree::fromJsonString(standardFractureParamJson());
+    }
+
+    if (filename == "standard") {
+        // the legacy PostSolve set, with the injected fluid's mobility in the fracture
+        auto prm = Opm::PropertyTree::fromJsonString(standardFractureParamJson());
+        prm.put("fractureparam.solver.fracture_fluid_mobility", std::string("injected_fluid"));
+        return prm;
     }
 
     if (filename == "sequential_implicit_legacy") {
