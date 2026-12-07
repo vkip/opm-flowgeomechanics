@@ -1484,7 +1484,6 @@ private:
                 }
             }
             r.minpvRemoved = b.minpvRemoved();
-            r.pillarsFromBoxLayer = lgrs.pillarsFromBoxLayer();
             requests.push_back(std::move(r));
         }
         return requests;
