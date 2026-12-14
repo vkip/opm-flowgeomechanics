@@ -381,12 +381,15 @@ public:
         std::vector<int> toMech;        // deck Cartesian -> mechanics Cartesian, -1 outside
         std::vector<int> deckActive;
         std::vector<double> deckZ;
+        int repairedColumns = 0;        // inactive columns given their neighbours' geometry
     };
 
     /// `flowBox` is the flow cells' bounding box (I1 I2 J1 J2 K1 K2, end exclusive).
+    /// `deckActnum`, if given, is the deck's ACTNUM before USEFLUX narrowed it.
     static SectorBuild buildSector(const RetainedCornerPointInput& processed,
                                    const MechSector::Spec& given, const std::array<int,3>& dd,
-                                   const std::array<int,6>& flowBox, const EclipseGrid* deckGrid)
+                                   const std::array<int,6>& flowBox, const EclipseGrid* deckGrid,
+                                   const std::vector<int>* deckActnum = nullptr)
     {
         SectorBuild s;
         s.spec = given;
@@ -414,6 +417,16 @@ public:
             s.deckActive.assign(static_cast<std::size_t>(dd[0])*dd[1]*dd[2], 1);
         }
         const auto& deckActive = s.deckActive;
+        if (spec.inactiveColumns != MechSector::InactiveColumns::Keep) {
+            MechSector::Grdecl full{dd, std::move(input.coord), std::move(input.zcorn)};
+            // USEFLUX deactivates the cells outside the sector, whose geometry is the deck's.
+            const auto& actnum = (deckActnum != nullptr && deckActnum->size() == deckActive.size())
+                ? *deckActnum : deckActive;
+            s.repairedColumns = MechSector::repairInactiveColumns(full, actnum, spec.box,
+                                                                  spec.inactiveColumns);
+            input.coord = std::move(full.coord);
+            input.zcorn = std::move(full.zcorn);
+        }
         input.actnum.clear();
         closeVerticalGaps_(input);
         s.deckZ = input.zcorn;
@@ -511,7 +524,8 @@ public:
                     const MechSector::Spec& given,
                     const FlowGrid& flowGrid,
                     const CartesianMapper& flowCartesianMapper,
-                    const EclipseGrid* deckGrid = nullptr)
+                    const EclipseGrid* deckGrid = nullptr,
+                    const std::vector<int>* deckActnum = nullptr)
         : sector_(true)
     {
         const auto& comm = flowGrid.comm();
@@ -559,7 +573,7 @@ public:
         int mismatch = 0;
         if (isRoot) {
             flowZ = processed->zcorn; // building the mech grid replaces *processed
-            s = buildSector(*processed, given, dd, flowBox, deckGrid);
+            s = buildSector(*processed, given, dd, flowBox, deckGrid, deckActnum);
             const auto& g = s.built.grid;
             if (!s.spec.dump.empty()) {
                 // Written again below with FLOWCELL; this copy survives a failing grid build.
@@ -651,6 +665,10 @@ public:
            << " padding cells" << (parallel ? " on rank 0" : "");
         if (spec.straighten) {
             os << "; pillars straightened, corners moved up to " << built.moved << " m";
+        }
+        if (s.repairedColumns > 0) {
+            os << "; " << s.repairedColumns << " columns inactive in every layer took the geometry "
+               << "of the columns around them";
         }
         if (spec.bendPillars) {
             os << "; pillars bent at the box top and bottom (" << built.evened

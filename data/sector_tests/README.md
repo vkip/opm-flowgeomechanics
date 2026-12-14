@@ -79,6 +79,15 @@ the line between the two it lies between.
 
 The run warns when a column's pillars cross or fold within its depths.
 
+Box columns inactive in every layer of the deck's ACTNUM are often left by the exporter at
+placeholder depths far from the reservoir, which pulls the padding out of shape. By default
+(`"inactive_columns": "detached"`) such a column with a corner outside the depths of the
+box's active cells takes the geometry of the columns around it instead: each layer's corner
+depths, and the pillars only such columns use, are interpolated from the columns around.
+Active cells and the pillars they use do not change, so flow is unaffected. `"all"` does this
+for every such column, `"keep"` leaves the deck's geometry as it is. In a USEFLUX sector the
+deck's ACTNUM before USEFLUX decides, so the cells outside FLUXNUM keep their geometry.
+
 With `"bend_pillars": true` (top level), each box pillar continues vertically above the
 shallowest and below the deepest box corner on it, where the fault-healing padding layer
 ends. The top and bottom padding then hangs on vertical pillars too. The dumped GRDECL

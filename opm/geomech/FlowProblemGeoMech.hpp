@@ -890,7 +890,8 @@ namespace Opm{
                         simulator.vanguard().grid(),
                         simulator.vanguard().cartesianIndexMapper(),
                         simulator.vanguard().grid().comm().rank() == 0 ? &eclState.getInputGrid()
-                                                                       : nullptr);
+                                                                       : nullptr,
+                        actnumBeforeUseFlux());
                     geoMechModel_.setMechGrid(*mechGridContext_);
                 }
                 else if(coarsen_file != "none" && !separate){

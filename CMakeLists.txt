@@ -668,6 +668,9 @@ set_tests_properties(Unit.PiecesWithoutSink PROPERTIES TIMEOUT 30 LABELS "physic
 add_executable(test_mech_side_direction tests/test_mech_side_direction.cpp)
 target_link_libraries(test_mech_side_direction PRIVATE opmflowgeomechanics)
 add_test(NAME Unit.MechSideDirection COMMAND $<TARGET_FILE:test_mech_side_direction>)
+add_executable(test_mech_sector_geometry tests/test_mech_sector_geometry.cpp)
+target_link_libraries(test_mech_sector_geometry PRIVATE opmflowgeomechanics)
+add_test(NAME Unit.MechSectorGeometry COMMAND $<TARGET_FILE:test_mech_sector_geometry>)
 set_tests_properties(Unit.MechSideDirection PROPERTIES TIMEOUT 30 LABELS "physics;unit")
 
 add_executable(test_mech_column_temperature tests/test_mech_column_temperature.cpp)

@@ -58,9 +58,15 @@ struct Padding
     bool sideDirection = false;      // lateral, inclined: one outward direction per side, so pillars cannot cross
 };
 
+/// Box columns inactive in every layer of the deck: `Detached` ones (a corner outside
+/// the depths of the box's active cells, as exporters' placeholder geometry often is), or
+/// `All`, take the geometry of the columns around them; `Keep` leaves them.
+enum class InactiveColumns { Keep, Detached, All };
+
 struct Spec
 {
     std::array<int,6> box{};    // I1 I2 J1 J2 K1 K2, zero-based, end exclusive
+    InactiveColumns inactiveColumns = InactiveColumns::Detached;
     bool boxFromFlow = false;   // box = the flow cells' bounding box plus `margin`
     std::array<int,3> margin{};
     Padding lateral, top, bottom;
@@ -156,6 +162,225 @@ inline Grdecl extractBox(const Grdecl& in, const std::array<int,6>& b)
             in.zcorn[zIndex(in.dims, i + b[0], j + b[2], k + b[4], ci, cj, ck)];
     }
     return out;
+}
+
+/// Lattice points not in `known`, breadth first from the known ones.
+inline std::vector<int> fillOrder(const std::vector<char>& known, int nx, int ny)
+{
+    std::vector<int> order, front;
+    std::vector<char> seen(known);
+    for (int p = 0; p < nx*ny; ++p) {
+        if (known[p]) {
+            front.push_back(p);
+        }
+    }
+    while (!front.empty()) {
+        std::vector<int> next;
+        for (const int p : front) {
+            const int i = p % nx, j = p / nx;
+            for (const auto& [di, dj] : {std::pair{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
+                const int a = i + di, b = j + dj;
+                if (a < 0 || a >= nx || b < 0 || b >= ny || seen[a + nx*b]) {
+                    continue;
+                }
+                seen[a + nx*b] = 1;
+                next.push_back(a + nx*b);
+                order.push_back(a + nx*b);
+            }
+        }
+        front = std::move(next);
+    }
+    return order;
+}
+
+/// f at the points of `order` from the known points: each first the mean of its
+/// lattice neighbours set before it, then relaxed to the mean of all of them.
+inline void fillLattice(std::vector<double>& f, const std::vector<char>& known,
+                        const std::vector<int>& order, int nx, int ny)
+{
+    std::vector<char> set(known);
+    const auto mean = [&](int p) {
+        const int i = p % nx, j = p / nx;
+        double sum = 0.0;
+        int n = 0;
+        for (const auto& [di, dj] : {std::pair{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
+            const int a = i + di, b = j + dj;
+            if (a >= 0 && a < nx && b >= 0 && b < ny && set[a + nx*b]) {
+                sum += f[a + nx*b];
+                ++n;
+            }
+        }
+        return sum/n;
+    };
+    for (const int p : order) {
+        f[p] = mean(p);
+        set[p] = 1;
+    }
+    // Over-relaxed Gauss-Seidel towards the discrete Laplace solution.
+    for (int sweep = 0; sweep < 10000; ++sweep) {
+        double change = 0.0;
+        for (const int p : order) {
+            const double v = f[p] + 1.8*(mean(p) - f[p]);
+            change = std::max(change, std::abs(v - f[p]));
+            f[p] = v;
+        }
+        if (change < 1e-3) {
+            break;
+        }
+    }
+}
+
+/// Box columns of the deck grid `g` that are inactive (`active`, deck ACTNUM) in
+/// every layer: those `Detached` (a corner outside the depths of the box's active
+/// cells), or `All` of them, get each layer's corner depths, and the pillars only
+/// such columns use, interpolated from the columns around. Cells of other columns
+/// and the pillars they use stay. Returns the number of columns changed.
+inline int repairInactiveColumns(Grdecl& g, const std::vector<int>& active,
+                                 const std::array<int,6>& box, InactiveColumns mode)
+{
+    const auto& d = g.dims;
+    const int nx = d[0], ny = d[1], nz = d[2];
+    const std::size_t nc = static_cast<std::size_t>(nx)*ny;
+    if (mode == InactiveColumns::Keep || active.size() != nc*nz) {
+        return 0;
+    }
+    std::vector<char> dead(nc, 1);
+    for (std::size_t c = 0; c < active.size(); ++c) {
+        if (active[c] != 0) {
+            dead[c % nc] = 0;
+        }
+    }
+    const auto inBox = [&box](int i, int j) {
+        return i >= box[0] && i < box[1] && j >= box[2] && j < box[3];
+    };
+    const auto span = [&](int i, int j) {
+        std::array<double,2> s{std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest()};
+        for (int k = 0; k < nz; ++k)
+        for (int c = 0; c < 8; ++c) {
+            const double z = g.zcorn[zIndex(d, i, j, k, c & 1, (c >> 1) & 1, c >> 2)];
+            s[0] = std::min(s[0], z);
+            s[1] = std::max(s[1], z);
+        }
+        return s;
+    };
+    // Depths of the box's active cells.
+    double lo = std::numeric_limits<double>::max(), hi = std::numeric_limits<double>::lowest();
+    for (int k = 0; k < nz; ++k)
+    for (int j = box[2]; j < box[3]; ++j)
+    for (int i = box[0]; i < box[1]; ++i) {
+        if (active[i + nx*(j + static_cast<std::size_t>(ny)*k)] == 0) {
+            continue;
+        }
+        for (int c = 0; c < 8; ++c) {
+            const double z = g.zcorn[zIndex(d, i, j, k, c & 1, (c >> 1) & 1, c >> 2)];
+            lo = std::min(lo, z);
+            hi = std::max(hi, z);
+        }
+    }
+    if (lo > hi) {
+        return 0;    // nothing active to take the geometry from
+    }
+    std::vector<char> repair(nc, 0);
+    int repaired = 0;
+    for (int j = box[2]; j < box[3]; ++j)
+    for (int i = box[0]; i < box[1]; ++i) {
+        if (!dead[i + nx*j]) {
+            continue;
+        }
+        const auto s = span(i, j);
+        if (mode == InactiveColumns::All || s[0] < lo || s[1] > hi) {
+            repair[i + nx*j] = 1;
+            ++repaired;
+        }
+    }
+    if (repaired == 0) {
+        return 0;
+    }
+
+    // Columns the geometry comes from: kept box columns and active ones around the box,
+    // on a lattice of pillars reaching `margin` columns beyond the box.
+    const auto source = [&](int i, int j) {
+        if (i < 0 || i >= nx || j < 0 || j >= ny) {
+            return false;
+        }
+        const int c = i + nx*j;
+        return !repair[c] && (!dead[c] || inBox(i, j));
+    };
+    const auto replaced = [&](int i, int j) {
+        return i < 0 || i >= nx || j < 0 || j >= ny || repair[i + nx*j];
+    };
+    constexpr int margin = 10;
+    const int ox = std::max(0, box[0] - margin), oy = std::max(0, box[2] - margin);
+    const int lx = std::min(nx, box[1] + margin) - ox + 1, ly = std::min(ny, box[3] + margin) - oy + 1;
+    const int px = nx + 1;
+    const auto pillar = [&](int p) { return (p % lx + ox) + px*(p / lx + oy); };
+    std::vector<char> knownZ(static_cast<std::size_t>(lx)*ly, 0), knownXY(knownZ);
+    for (int p = 0; p < lx*ly; ++p) {
+        const int i = p % lx + ox, j = p / lx + oy;
+        knownZ[p] = source(i - 1, j - 1) || source(i, j - 1) || source(i - 1, j) || source(i, j);
+        // A pillar moves only if nothing but repaired columns uses it.
+        knownXY[p] = !(replaced(i - 1, j - 1) && replaced(i, j - 1)
+                       && replaced(i - 1, j) && replaced(i, j));
+    }
+    const auto orderXY = fillOrder(knownXY, lx, ly);
+    const auto orderZ = fillOrder(knownZ, lx, ly);
+    std::vector<double> f(knownZ.size());
+    for (int a6 = 0; a6 < 6; ++a6) {
+        for (int p = 0; p < lx*ly; ++p) {
+            f[p] = g.coord[6*pillar(p) + a6];
+        }
+        fillLattice(f, knownXY, orderXY, lx, ly);
+        for (const int p : orderXY) {
+            g.coord[6*pillar(p) + a6] = f[p];
+        }
+    }
+    for (int k = 0; k < nz; ++k)
+    for (int ck = 0; ck < 2; ++ck) {
+        for (int p = 0; p < lx*ly; ++p) {
+            if (!knownZ[p]) {
+                continue;
+            }
+            double sum = 0.0;
+            int n = 0;
+            for (int cj = 0; cj < 2; ++cj)
+            for (int ci = 0; ci < 2; ++ci) {
+                const int i = p % lx + ox - 1 + ci, j = p / lx + oy - 1 + cj;
+                if (source(i, j)) {
+                    sum += g.zcorn[zIndex(d, i, j, k, 1 - ci, 1 - cj, ck)];
+                    ++n;
+                }
+            }
+            f[p] = sum/n;
+        }
+        fillLattice(f, knownZ, orderZ, lx, ly);
+        for (int j = box[2]; j < box[3]; ++j)
+        for (int i = box[0]; i < box[1]; ++i) {
+            if (!repair[i + nx*j]) {
+                continue;
+            }
+            for (int cj = 0; cj < 2; ++cj)
+            for (int ci = 0; ci < 2; ++ci) {
+                g.zcorn[zIndex(d, i, j, k, ci, cj, ck)] = f[(i - ox + ci) + lx*(j - oy + cj)];
+            }
+        }
+    }
+    // Layers in order down each repaired corner line.
+    for (int j = box[2]; j < box[3]; ++j)
+    for (int i = box[0]; i < box[1]; ++i) {
+        if (!repair[i + nx*j]) {
+            continue;
+        }
+        for (int c = 0; c < 4; ++c) {
+            double z = std::numeric_limits<double>::lowest();
+            for (int k = 0; k < nz; ++k)
+            for (int ck = 0; ck < 2; ++ck) {
+                double& v = g.zcorn[zIndex(d, i, j, k, c & 1, c >> 1, ck)];
+                v = std::max(v, z);
+                z = v;
+            }
+        }
+    }
+    return repaired;
 }
 
 /// The grid as GRDECL, with one extra integer array per entry of `ints`.
@@ -637,6 +862,16 @@ inline Spec readSpec(const std::string& file, const std::array<int,3>& deckDims)
             OPM_THROW(std::runtime_error, "Mechanics sector: \"margin\" needs three numbers");
         }
         spec.margin = {(*margin)[0], (*margin)[1], (*margin)[2]};
+    }
+    const auto inactive = tree.get<std::string>("inactive_columns", "detached");
+    if (inactive == "keep") {
+        spec.inactiveColumns = InactiveColumns::Keep;
+    } else if (inactive == "detached") {
+        spec.inactiveColumns = InactiveColumns::Detached;
+    } else if (inactive == "all") {
+        spec.inactiveColumns = InactiveColumns::All;
+    } else {
+        OPM_THROW(std::runtime_error, "Mechanics sector: \"inactive_columns\" is keep, detached or all");
     }
     spec.straighten = tree.get<bool>("straighten", false);
     spec.bendPillars = tree.get<bool>("bend_pillars", false);
