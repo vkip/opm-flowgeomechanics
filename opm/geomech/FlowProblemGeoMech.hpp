@@ -1542,7 +1542,7 @@ namespace Opm{
             }
 
             if (!mechVtkWriter_) {
-                const std::string dir = Parameters::Get<Parameters::OutputDir>() + "/mech";
+                const std::string dir = this->simulator().vanguard().eclState().getIOConfig().getOutputDir() + "/mech";
                 std::filesystem::create_directories(dir);
                 mechVtkWriter_ = std::make_unique<MechVtkWriter>(
                     /*asyncWriting=*/false, gv, dir,

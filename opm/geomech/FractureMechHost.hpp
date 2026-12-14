@@ -88,7 +88,7 @@ inline long peakRssMb()
             }
             if (!serializer.isSerializing()) {
                 Opm::PropertyTree param = simulator_.problem().getFractureParam();
-                param.put("outputdir", Parameters::Get<Parameters::OutputDir>());
+                param.put("outputdir", simulator_.vanguard().eclState().getIOConfig().getOutputDir());
                 param.put("casename", simulator_.vanguard().caseName());
                 fracturemodel_ = std::make_unique<FractureModel>(simulator_.vanguard().grid(),
                                                                  std::vector<Opm::Well>{},
@@ -161,7 +161,7 @@ inline long peakRssMb()
                     // take all wells and perforations
                     const std::vector<Opm::Well>& wells = problem.wellModel().getLocalWells(end_step);
                     const auto& grid = simulator_.vanguard().grid();
-                    std::string outputDir = Parameters::Get<Parameters::OutputDir>();
+                    std::string outputDir = simulator_.vanguard().eclState().getIOConfig().getOutputDir();
                     std::string caseName  = simulator_.vanguard().caseName();
                     param.put("outputdir", outputDir);
                     param.put("casename", caseName);
