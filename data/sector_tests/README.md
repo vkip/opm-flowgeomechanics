@@ -90,9 +90,13 @@ deck's ACTNUM before USEFLUX decides, so the cells outside FLUXNUM keep their ge
 
 With `"bend_pillars": true` (top level), each box pillar continues vertically above the
 shallowest and below the deepest box corner on it, where the fault-healing padding layer
-ends. The top and bottom padding then hangs on vertical pillars too. The dumped GRDECL
-keeps straight pillars, since the format cannot hold the bend; look at the grid through
-`--vtk-write-mech-grid` instead.
+ends. The top and bottom padding then hangs on vertical pillars too. Where neighbouring
+pillars would bend at depths further apart than half their spacing over their slant, the
+deeper (shallower) bend moves up (down), so no pillar overtakes a neighbour that is already
+vertical; this matters for narrow columns on steep pillars. With two or more top (bottom)
+padding cells, the first one ends exactly where each pillar bends, so no padding cell
+straddles a bend. The dumped GRDECL keeps straight pillars, since the format cannot hold
+the bend; look at the grid through `--vtk-write-mech-grid` instead.
 
 Padding cells, and box cells outside the flow grid, take YMODULE and PRATIO from the
 nearest box cell and carry no pressure load. In a thermal run with heat-loss columns

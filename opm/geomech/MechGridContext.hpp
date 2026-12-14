@@ -671,8 +671,9 @@ public:
                << "of the columns around them";
         }
         if (spec.bendPillars) {
-            os << "; pillars bent at the box top and bottom (" << built.evened
-               << " moved to unfold a column)";
+            os << "; pillars bent at the box top and bottom (" << built.limited
+               << " moved to keep neighbours' bend depths close, " << built.evened
+               << " to unfold a column)";
         }
         OpmLog::info(os.str());
         if (built.folded > 0) {

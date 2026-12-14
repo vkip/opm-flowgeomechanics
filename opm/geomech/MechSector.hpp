@@ -28,6 +28,7 @@
 #include <fstream>
 #include <utility>
 #include <limits>
+#include <queue>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -114,6 +115,7 @@ struct Result
     std::array<int,3> origin{};
     double moved = 0.0;    // largest corner move by straightening
     int folded = 0;        // columns whose pillars cross or fold within the grid's depths
+    int limited = 0;       // pillars whose bend moved to keep bend depths of neighbours close
     int evened = 0;        // pillars whose bend moved to keep a column unfolded
 };
 
@@ -604,7 +606,6 @@ inline Grdecl padLateral(const Grdecl& in, int axis, const Padding& pad,
 /// Layers above and below that follow the box's top and bottom surfaces.
 inline Grdecl padVertical(const Grdecl& in, const Padding& top, const Padding& bottom)
 {
-    const auto ft = widths(top), fb = widths(bottom);
     const int nt = top.cells, nb = bottom.cells;
     const auto& d = in.dims;
     Grdecl out;
@@ -638,6 +639,16 @@ inline Grdecl padVertical(const Grdecl& in, const Padding& top, const Padding& b
         topP[p] = std::min(topP[p], in.zcorn[zIndex(d, i, j, 0, ci, cj, 0)]);
         botP[p] = std::max(botP[p], in.zcorn[zIndex(d, i, j, d[2] - 1, ci, cj, 1)]);
     }
+    // A pillar bent above (below) the box bends where its shared layers start, so
+    // no cell has a kinked edge.
+    for (std::size_t p = 0; p < topP.size() && !in.bend.empty(); ++p) {
+        if (!std::isnan(in.bend[2*p])) {
+            topP[p] = std::min(topP[p], in.bend[2*p]);
+        }
+        if (!std::isnan(in.bend[2*p + 1])) {
+            botP[p] = std::max(botP[p], in.bend[2*p + 1]);
+        }
+    }
     // Boundaries of the shared layers at each pillar: z[m] is the far side of layer m.
     const auto shared = [&](const std::vector<double>& surf, const Padding& pad,
                             const std::vector<double>& f, bool up) {
@@ -652,8 +663,27 @@ inline Grdecl padVertical(const Grdecl& in, const Padding& top, const Padding& b
         }
         return z;
     };
-    const auto zt = nt > 0 ? shared(topP, top, ft, true) : std::vector<std::vector<double>>{};
-    const auto zb = nb > 0 ? shared(botP, bottom, fb, false) : std::vector<std::vector<double>>{};
+    // With bent pillars the first layer ends where the pillar bends, so each padding
+    // cell lies wholly on the slanted or wholly on the vertical part of its pillars;
+    // the other layers share the rest.
+    const bool healT = !in.bend.empty() && nt > 1, healB = !in.bend.empty() && nb > 1;
+    const auto rest = [](const Padding& pad, bool heal) {
+        Padding p = pad;
+        p.cells -= heal ? 1 : 0;
+        return p;
+    };
+    auto zt = nt > 0 ? shared(topP, rest(top, healT), widths(rest(top, healT)), true)
+                     : std::vector<std::vector<double>>{};
+    auto zb = nb > 0 ? shared(botP, rest(bottom, healB), widths(rest(bottom, healB)), false)
+                     : std::vector<std::vector<double>>{};
+    for (std::size_t p = 0; p < topP.size(); ++p) {
+        if (healT) {
+            zt[p].insert(zt[p].begin(), topP[p]);
+        }
+        if (healB) {
+            zb[p].insert(zb[p].begin(), botP[p]);
+        }
+    }
 
     for (int j = 0; j < d[1]; ++j)
     for (int i = 0; i < d[0]; ++i)
@@ -756,6 +786,71 @@ inline bool columnFolds(const Grdecl& g, int i, int j, double z0, double z1, dou
     return false;
 }
 
+/// Bend depths of neighbouring pillars (diagonals included) may differ by at most
+/// half their horizontal distance over their larger slant, so that above (below)
+/// the box no pillar overtakes a neighbour that is already vertical. Each bend
+/// stays as deep (shallow) as that allows. Returns the number of bends moved.
+inline int limitBendSteps(Grdecl& g)
+{
+    const auto& d = g.dims;
+    const int px = d[0] + 1, py = d[1] + 1, np = px*py;
+    const auto slant = [&g](int p) {
+        const double* c = &g.coord[6*p];
+        const double dz = c[5] - c[2];
+        return std::abs(dz) < 1e-12 ? 0.0 : std::hypot(c[3] - c[0], c[4] - c[1])/std::abs(dz);
+    };
+    int moved = 0;
+    for (int e = 0; e < 2; ++e) {
+        // Top bends: b = min(b, b_q + L). Bottom bends, negated: the same.
+        const double sign = e == 0 ? 1.0 : -1.0;
+        std::vector<double> b(np);
+        for (int p = 0; p < np; ++p) {
+            b[p] = sign*g.bend[2*p + e];
+        }
+        using Item = std::pair<double,int>;
+        std::priority_queue<Item, std::vector<Item>, std::greater<Item>> queue;
+        for (int p = 0; p < np; ++p) {
+            queue.emplace(b[p], p);
+        }
+        std::vector<char> done(np, 0);
+        while (!queue.empty()) {
+            const auto [v, p] = queue.top();
+            queue.pop();
+            if (done[p] || v > b[p]) {
+                continue;
+            }
+            done[p] = 1;
+            const int i = p % px, j = p / px;
+            for (int dj = -1; dj <= 1; ++dj)
+            for (int di = -1; di <= 1; ++di) {
+                const int a = i + di, c = j + dj;
+                if ((di == 0 && dj == 0) || a < 0 || a >= px || c < 0 || c >= py || done[a + px*c]) {
+                    continue;
+                }
+                const int q = a + px*c;
+                const double s = std::max(slant(p), slant(q));
+                if (s < 1e-6) {
+                    continue;
+                }
+                const double z = sign*b[p];
+                const auto xp = pillarAt(&g.coord[6*p], z), xq = pillarAt(&g.coord[6*q], z);
+                const double limit = 0.5*std::hypot(xp[0] - xq[0], xp[1] - xq[1])/s;
+                if (b[p] + limit < b[q]) {
+                    b[q] = b[p] + limit;
+                    queue.emplace(b[q], q);
+                }
+            }
+        }
+        for (int p = 0; p < np; ++p) {
+            if (sign*b[p] != g.bend[2*p + e]) {
+                g.bend[2*p + e] = sign*b[p];
+                ++moved;
+            }
+        }
+    }
+    return moved;
+}
+
 /// Where a column folds above (below) the box because its pillars bend at
 /// different depths, bend all four at the shallowest (deepest) of them.
 inline int evenBends(Grdecl& g)
@@ -829,6 +924,7 @@ inline Result build(const Grdecl& deck, const Spec& spec)
     }
     if (spec.bendPillars) {
         r.grid.bend = boxBends(r.grid);
+        r.limited = limitBendSteps(r.grid);
         r.evened = evenBends(r.grid);
     }
     if (spec.lateral.cells > 0) {

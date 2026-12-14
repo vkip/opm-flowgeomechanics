@@ -153,6 +153,76 @@ void specReadsInactiveColumns()
     std::cout << "spec: inactive_columns read, default detached\n";
 }
 
+// Two 12 m wide columns on pillars slanting 1.1 m per m of depth. The east pillar
+// sits 30 m deeper, so bent at the box tops the middle pillar, still slanting
+// above it, overtakes the east one: the second column folds.
+void bendStepsAreLimited()
+{
+    Grdecl g;
+    g.dims = {2, 1, 1};
+    for (int j = 0; j <= 1; ++j)
+    for (int i = 0; i <= 2; ++i) {
+        const double x = 12.0*i, y = 100.0*j;
+        g.coord.insert(g.coord.end(), {x + 1.1*2000.0, y, 0.0, x - 1.1*1000.0, y, 3000.0});
+    }
+    g.zcorn.resize(8*2);
+    for (int i = 0; i < 2; ++i)
+    for (int c = 0; c < 8; ++c) {
+        const int ci = c & 1, ck = c >> 2;
+        const double top = (i + ci == 2) ? 2230.0 : 2200.0;
+        g.zcorn[zIndex(g.dims, i, 0, 0, ci, (c >> 1) & 1, ck)] = ck ? 2300.0 : top;
+    }
+    g.bend = boxBends(g);
+    require(foldedColumns(g) == 1, "pillars bent at the box tops fold the second column");
+    const int moved = limitBendSteps(g);
+    require(moved == 2 && foldedColumns(g) == 0, "limited bend steps leave no fold");
+    for (int j = 0; j <= 1; ++j) {
+        require(std::abs(g.bend[2*(2 + 3*j)] - (2200.0 + 0.5*12.0/std::hypot(1.1, 0.0))) < 1e-6,
+                "the east pillars bend half a column width over the slant below their neighbours");
+    }
+    std::cout << "bend steps limited: no fold\n";
+}
+
+// With bent pillars the first padding layer spans from the box top to where each
+// pillar bends, so no padding cell straddles a bend.
+void firstPaddingLayerEndsAtTheBend()
+{
+    Grdecl deck;
+    deck.dims = {2, 1, 1};
+    for (int j = 0; j <= 1; ++j)
+    for (int i = 0; i <= 2; ++i) {
+        const double x = 12.0*i, y = 100.0*j;
+        deck.coord.insert(deck.coord.end(), {x + 1.1*2000.0, y, 0.0, x - 1.1*1000.0, y, 3000.0});
+    }
+    deck.zcorn.resize(8*2);
+    for (int i = 0; i < 2; ++i)
+    for (int c = 0; c < 8; ++c) {
+        const int ci = c & 1, ck = c >> 2;
+        // Column 1 sits 30 m deeper at its east pillars: a step of 30 m at the middle pillar.
+        const double top = (i == 1 && ci == 1) ? 2230.0 : 2200.0;
+        deck.zcorn[zIndex(deck.dims, i, 0, 0, ci, (c >> 1) & 1, ck)] = ck ? 2300.0 : top;
+    }
+    Spec spec;
+    spec.box = {0, 2, 0, 1, 0, 1};
+    spec.bendPillars = true;
+    spec.top.cells = 2;
+    spec.top.depth = 370.0;
+    spec.top.growth = 1.5;
+    const auto r = build(deck, spec);
+    const auto& g = r.grid;
+    for (int i = 0; i < 2; ++i)
+    for (int c = 0; c < 4; ++c) {
+        const int ci = c & 1, cj = c >> 1;
+        const int p = (i + ci) + 3*cj;
+        require(g.zcorn[zIndex(g.dims, i, 0, 1, ci, cj, 0)] == g.bend[2*p],
+                "the first padding layer ends at the pillar's bend");
+        require(g.zcorn[zIndex(g.dims, i, 0, 1, ci, cj, 1)] == g.zcorn[zIndex(g.dims, i, 0, 2, ci, cj, 0)],
+                "and starts at the box top");
+        require(g.zcorn[zIndex(g.dims, i, 0, 0, ci, cj, 0)] == 370.0, "the second reaches the depth");
+    }
+    require(r.folded == 0, "no column folds");
+    std::cout << "first padding layer ends at the bend\n";
+}
 } // namespace
 
 int main()
@@ -162,6 +232,8 @@ int main()
         inactiveColumnsInPlaceStay();
         inactiveColumnInPlaceBesideDetachedStays();
         specReadsInactiveColumns();
+        bendStepsAreLimited();
+        firstPaddingLayerEndsAtTheBend();
     } catch (const std::exception& e) {
         std::cerr << "FAILED: " << e.what() << "\n";
         return 1;
