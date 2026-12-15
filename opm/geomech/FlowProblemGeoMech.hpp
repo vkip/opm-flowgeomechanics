@@ -22,7 +22,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <filesystem>
+#include <unordered_map>
+#include <dune/grid/io/file/vtk/vtkwriter.hh>
 #include <opm/common/ErrorMacros.hpp>
 #include <fmt/format.h>
 
@@ -1417,10 +1420,6 @@ namespace Opm{
             if (ctx == nullptr || !Parameters::Get<Parameters::VtkWriteMechGrid>()) {
                 return;
             }
-            if (this->gridView().comm().size() > 1) {
-                OpmLog::warning("VTK on the mechanics grid is written in serial runs only");
-                return;
-            }
             const auto& map = geoMechModel_.mechFlowMap();
             const auto& gv = ctx->grid().leafGridView();
             const std::size_t nm = gv.size(0), nf = this->model().numGridDof();
@@ -1458,14 +1457,20 @@ namespace Opm{
             // Outside the flow cells the state is the initial one: pressure and temperature
             // follow the depth trend of the flow cells' initial values, the temperature
             // changed by the heat-loss column a cell lies behind.
+            // Over the interior flow cells of all ranks, so every rank uses the same trend.
             const auto trend = [&](const std::vector<double>& v) {
-                double sz = 0, sv = 0, szz = 0, szv = 0;
-                for (std::size_t f = 0; f < nf; ++f) {
-                    sz += fdepth[f]; sv += v[f]; szz += fdepth[f]*fdepth[f]; szv += fdepth[f]*v[f];
+                double sums[5] = {0, 0, 0, 0, 0};
+                const auto& fv = this->gridView();
+                for (const auto& e : elements(fv, Dune::Partitions::interior)) {
+                    const auto f = fv.indexSet().index(e);
+                    sums[0] += 1.0; sums[1] += fdepth[f]; sums[2] += v[f];
+                    sums[3] += fdepth[f]*fdepth[f]; sums[4] += fdepth[f]*v[f];
                 }
-                const double den = nf*szz - sz*sz;
-                const double b = (den != 0.0) ? (nf*szv - sz*sv)/den : 0.0;
-                return std::pair{(sv - b*sz)/nf, b};
+                fv.comm().sum(sums, 5);
+                const auto [n, sz, sv, szz, szv] = sums;
+                const double den = n*szz - sz*sz;
+                const double b = (den != 0.0) ? (n*szv - sz*sv)/den : 0.0;
+                return std::pair{(n > 0) ? (sv - b*sz)/n : 0.0, b};
             };
             const auto [pa, pb] = trend(flow[P0]);
             const auto [ta, tb] = trend(flow[T0]);
@@ -1542,6 +1547,15 @@ namespace Opm{
                 }
             }
 
+            if (gv.comm().size() > 1) {
+                writeMechGridVtkGathered_(time, *ctx, stress, strain, delstress,
+                                          {pres, dp, temp, sw, so, sg, poro,
+                                           geoMechModel_.mechCellYModule(), geoMechModel_.mechCellPRatio(),
+                                           flowcell, padding},
+                                          disp);
+                return;
+            }
+
             if (!mechVtkWriter_) {
                 const std::string dir = this->simulator().vanguard().eclState().getIOConfig().getOutputDir() + "/mech";
                 std::filesystem::create_directories(dir);
@@ -1594,6 +1608,248 @@ namespace Opm{
             mechVtkWriter_->attachVectorElementData(mechVtkVectors_[1], "ijk");
             mechVtkWriter_->endWrite(/*onlyDiscard=*/false);
         }
+
+        /// Dune's VTKWriter writes a parallel set of pieces whenever the grid view's
+        /// communicator has more than one rank; this one writes rank 0's global view alone.
+        class SerialMechVtkWriter : public Dune::VTKWriter<Dune::CpGrid::LeafGridView>
+        {
+        public:
+            using Dune::VTKWriter<Dune::CpGrid::LeafGridView>::VTKWriter;
+            std::string writeSerial(const std::string& name)
+            {
+                return this->write(name, Dune::VTK::ascii, /*commRank*/ 0, /*commSize*/ 1);
+            }
+        };
+
+        /// `n` components per cell (codim 0) or per vertex (codim 3), by index set index.
+        class MechVtkArray : public Dune::VTKFunction<Dune::CpGrid::LeafGridView>
+        {
+            using GV = Dune::CpGrid::LeafGridView;
+            using Element = GV::Codim<0>::Entity;
+        public:
+            MechVtkArray(std::string name, const GV& gv, const std::vector<double>& data, int n, int codim)
+                : name_(std::move(name)), gv_(gv), data_(data), n_(n), codim_(codim) {}
+            std::string name() const override { return name_; }
+            int ncomps() const override { return n_; }
+            double evaluate(int comp, const Element& e, const Dune::FieldVector<double,3>& xi) const override
+            {
+                if (codim_ == 0) {
+                    return data_[n_*gv_.indexSet().index(e) + comp];
+                }
+                // The corner nearest to xi, as Dune::P1VTKFunction does.
+                const auto& ref = Dune::ReferenceElements<double,3>::general(e.type());
+                int best = 0;
+                double min = 1e100;
+                for (int i = 0; i < static_cast<int>(e.subEntities(3)); ++i) {
+                    auto d = ref.position(i, 3);
+                    d -= xi;
+                    if (d.infinity_norm() < min) {
+                        min = d.infinity_norm();
+                        best = i;
+                    }
+                }
+                return data_[n_*gv_.indexSet().subIndex(e, best, 3) + comp];
+            }
+        private:
+            std::string name_;
+            GV gv_;
+            const std::vector<double>& data_;
+            int n_, codim_;
+        };
+
+        /// In parallel: the interior cells' values and their vertices' displacements are
+        /// gathered on rank 0, which writes one .vtu of the whole mechanics grid, as a
+        /// serial run does, since ResInsight reads one piece per time step.
+        void writeMechGridVtkGathered_(double time, const MechGridContext& ctx,
+                                       const std::vector<double>& stress,
+                                       const std::vector<double>& strain,
+                                       const std::vector<double>& delstress,
+                                       const std::vector<std::vector<double>>& scalars,
+                                       const std::vector<double>& disp)
+        {
+            const auto& gv = ctx.grid().leafGridView();
+            const auto& comm = gv.comm();
+            const auto& globalCell = ctx.grid().globalCell();
+            const std::size_t ns = scalars.size();
+            const std::size_t cellLen = 1 + 27 + ns;
+
+            std::vector<double> cells, verts;
+            std::vector<char> vertexSent(gv.size(3), 0);
+            for (const auto& e : elements(gv, Dune::Partitions::interior)) {
+                const std::size_t m = gv.indexSet().index(e);
+                cells.push_back(globalCell[m]);
+                for (const auto* t : {&stress, &strain, &delstress}) {
+                    cells.insert(cells.end(), t->begin() + 9*m, t->begin() + 9*m + 9);
+                }
+                for (const auto& sc : scalars) {
+                    cells.push_back(sc[m]);
+                }
+                for (int c = 0; c < 8; ++c) {
+                    const auto v = gv.indexSet().index(e.template subEntity<3>(c));
+                    if (vertexSent[v]) {
+                        continue;
+                    }
+                    vertexSent[v] = 1;
+                    const auto x = e.template subEntity<3>(c).geometry().corner(0);
+                    verts.insert(verts.end(), {x[0], x[1], x[2], disp[3*v], disp[3*v + 1], disp[3*v + 2]});
+                }
+            }
+            const auto gatherAll = [&comm](const std::vector<double>& local) {
+                const int n = static_cast<int>(local.size());
+                std::vector<int> counts(comm.size()), displ(comm.size(), 0);
+                comm.gather(&n, counts.data(), 1, 0);
+                std::vector<double> all;
+                if (comm.rank() == 0) {
+                    for (int r = 1; r < comm.size(); ++r) {
+                        displ[r] = displ[r - 1] + counts[r - 1];
+                    }
+                    all.resize(displ.back() + counts.back());
+                }
+                comm.gatherv(local.data(), n, all.data(), counts.data(), displ.data(), 0);
+                return all;
+            };
+            const auto allCells = gatherAll(cells);
+            const auto allVerts = gatherAll(verts);
+            if (comm.rank() != 0) {
+                return;
+            }
+
+            auto& grid = const_cast<Dune::CpGrid&>(ctx.grid());
+            grid.switchToGlobalView();
+            {
+                const auto gg = grid.leafGridView();
+                const std::size_t nc = gg.size(0), nv = gg.size(3);
+                const auto& gcell = grid.globalCell();
+                std::unordered_map<int, std::size_t> cellOfCartesian;
+                for (std::size_t c = 0; c < nc; ++c) {
+                    cellOfCartesian.emplace(gcell[c], c);
+                }
+                std::array<std::vector<double>, 9> rows;    // stress, strain, delstress: 3 rows each
+                rows.fill(std::vector<double>(3*nc, 0.0));
+                std::vector<std::vector<double>> sc(ns, std::vector<double>(nc, 0.0));
+                std::vector<double> ijk(3*nc);
+                std::size_t found = 0;
+                for (std::size_t o = 0; o + cellLen <= allCells.size(); o += cellLen) {
+                    const auto it = cellOfCartesian.find(static_cast<int>(allCells[o]));
+                    if (it == cellOfCartesian.end()) {
+                        continue;
+                    }
+                    const std::size_t c = it->second;
+                    ++found;
+                    for (int t = 0; t < 3; ++t) {
+                        for (int r = 0; r < 3; ++r) {
+                            for (int k = 0; k < 3; ++k) {
+                                rows[3*t + r][3*c + k] = allCells[o + 1 + 9*t + 3*r + k];
+                            }
+                        }
+                    }
+                    for (std::size_t q = 0; q < ns; ++q) {
+                        sc[q][c] = allCells[o + 28 + q];
+                    }
+                }
+                const auto dims = grid.logicalCartesianSize();
+                for (std::size_t c = 0; c < nc; ++c) {
+                    const int g = gcell[c];
+                    ijk[3*c] = g % dims[0];
+                    ijk[3*c + 1] = (g / dims[0]) % dims[1];
+                    ijk[3*c + 2] = g / (dims[0]*dims[1]);
+                }
+                // Vertices by position; both views hold the same coordinates.
+                const auto key = [](double x, double y, double z) {
+                    const auto q = [](double a) { return static_cast<long long>(std::llround(a*1.0e4)); };
+                    return std::array<long long,3>{q(x), q(y), q(z)};
+                };
+                struct KeyHash {
+                    std::size_t operator()(const std::array<long long,3>& k) const
+                    {
+                        return std::hash<long long>()(k[0]) ^ (std::hash<long long>()(k[1]) << 1)
+                            ^ (std::hash<long long>()(k[2]) << 2);
+                    }
+                };
+                std::unordered_map<std::array<long long,3>, std::size_t, KeyHash> vertexAt;
+                for (std::size_t o = 0; o + 6 <= allVerts.size(); o += 6) {
+                    vertexAt.emplace(key(allVerts[o], allVerts[o + 1], allVerts[o + 2]), o);
+                }
+                std::vector<double> gdisp(3*nv, 0.0), por(nv, 0.0), count(nv, 0.0);
+                std::size_t missing = 0;
+                for (const auto& v : vertices(gg)) {
+                    const auto vi = gg.indexSet().index(v);
+                    const auto x = v.geometry().corner(0);
+                    const auto it = vertexAt.find(key(x[0], x[1], x[2]));
+                    if (it == vertexAt.end()) {
+                        ++missing;
+                        continue;
+                    }
+                    for (int a = 0; a < 3; ++a) {
+                        gdisp[3*vi + a] = allVerts[it->second + 3 + a];
+                    }
+                }
+                // Node pore pressure from the cells around each node, as in a serial run.
+                for (const auto& e : elements(gg)) {
+                    const auto c = gg.indexSet().index(e);
+                    for (int k = 0; k < 8; ++k) {
+                        const auto vi = gg.indexSet().index(e.template subEntity<3>(k));
+                        por[vi] += sc[0][c];
+                        count[vi] += 1.0;
+                    }
+                }
+                for (std::size_t vi = 0; vi < nv; ++vi) {
+                    por[vi] /= std::max(count[vi], 1.0);
+                }
+                if (found != nc || missing > 0) {
+                    OpmLog::warning("Mechanics grid VTK: " + std::to_string(nc - found) + " cells and "
+                                    + std::to_string(missing) + " nodes not gathered; written as 0");
+                }
+
+                const auto& io = this->simulator().vanguard().eclState().getIOConfig();
+                const std::string dir = io.getOutputDir() + "/mech";
+                std::filesystem::create_directories(dir);
+                char num[16];
+                std::snprintf(num, sizeof(num), "-%05d", static_cast<int>(mechPvdEntries_.size()));
+                const std::string base = io.getBaseName() + num;
+
+                SerialMechVtkWriter writer(gg, Dune::VTK::conforming, Dune::VTK::Precision::float64);
+                const auto add = [&](const std::vector<double>& data, const std::string& name, int n, int codim) {
+                    auto fn = std::make_shared<MechVtkArray>(name, gg, data, n, codim);
+                    if (codim == 0) {
+                        writer.addCellData(fn);
+                    } else {
+                        writer.addVertexData(fn);
+                    }
+                };
+                // "disp" first among the point data: ResInsight takes the displacement from there.
+                add(gdisp, "disp", 3, 3);
+                add(por, "pressure", 1, 3);
+                const char* tensorNames[] = {"stress", "strain", "delstress"};
+                for (int t = 0; t < 3; ++t) {
+                    for (int r = 0; r < 3; ++r) {
+                        add(rows[3*t + r], std::string(tensorNames[t]) + "[" + std::to_string(r) + "]", 3, 0);
+                    }
+                }
+                const char* names[] = {"pressure", "pressureDiff", "temperature", "saturation_water",
+                                       "saturation_oil", "saturation_gas", "porosity", "ymodule",
+                                       "pratio", "FLOWCELL", "PADDING"};
+                for (std::size_t q = 0; q < ns && q < 11; ++q) {
+                    add(sc[q], names[q], 1, 0);
+                }
+                add(ijk, "ijk", 3, 0);
+                writer.writeSerial(dir + "/" + base);
+
+                mechPvdEntries_.emplace_back(time, base + ".vtu");
+                std::ofstream pvd(dir + "/" + io.getBaseName() + ".pvd");
+                pvd.precision(16);
+                pvd << "<?xml version=\"1.0\"?>\n"
+                    << "<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n"
+                    << " <Collection>\n";
+                for (const auto& [t, f] : mechPvdEntries_) {
+                    pvd << "   <DataSet timestep=\"" << t << "\" file=\"" << f << "\"/>\n";
+                }
+                pvd << " </Collection>\n</VTKFile>\n";
+            }
+            grid.switchToDistributedView();
+        }
+
+        std::vector<std::pair<double, std::string>> mechPvdEntries_;
 
         using MechVtkWriter = VtkMultiWriter<Dune::CpGrid::LeafGridView,
                                              getPropValue<TypeTag, Properties::VtkOutputFormat>()>;
