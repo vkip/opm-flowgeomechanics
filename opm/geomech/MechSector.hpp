@@ -48,13 +48,19 @@ struct Grdecl
 
 /// `cells` cells over `size` metres, each `growth` times the one before, the
 /// smallest next to the box. Vertically `depth` (if set) replaces `size`: the
-/// padding then reaches that depth in every column.
+/// padding then reaches that depth in every column. With `first` set, the cell
+/// next to the box on that side (low, high) is `first` metres instead: `build`
+/// chooses the fewest cells that do it with ratios of at most `growth`, and each
+/// side grows by the ratio that fills `reference` metres (`size` if unset).
 struct Padding
 {
     int cells = 0;
     double size = 0.0;
     double growth = 1.0;
     double depth = std::numeric_limits<double>::quiet_NaN();
+    std::array<double,2> first{std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::quiet_NaN()};
+    double reference = std::numeric_limits<double>::quiet_NaN();
     bool verticalPillars = false;    // lateral only
     bool sideDirection = false;      // lateral, inclined: one outward direction per side, so pillars cannot cross
 };
@@ -71,6 +77,11 @@ struct Spec
     bool boxFromFlow = false;   // box = the flow cells' bounding box plus `margin`
     std::array<int,3> margin{};
     Padding lateral, top, bottom;
+    // Lateral `first` per side: I-, I+, J-, J+; NaN for `lateral.cells` and `growth` as given.
+    std::array<double,4> lateralFirst{std::numeric_limits<double>::quiet_NaN(),
+                                      std::numeric_limits<double>::quiet_NaN(),
+                                      std::numeric_limits<double>::quiet_NaN(),
+                                      std::numeric_limits<double>::quiet_NaN()};
     bool straighten = false;
     bool bendPillars = false;   // box pillars vertical above and below the box
     std::string dump;           // GRDECL file of the generated grid, if set
@@ -117,6 +128,8 @@ struct Result
     int folded = 0;        // columns whose pillars cross or fold within the grid's depths
     int limited = 0;       // pillars whose bend moved to keep bend depths of neighbours close
     int evened = 0;        // pillars whose bend moved to keep a column unfolded
+    std::array<int,4> paddingCells{};    // I, J, top, bottom, as built
+    std::vector<std::array<int,2>> foldedAt;    // the first folded columns (I, J), zero-based
 };
 
 inline std::size_t zIndex(const std::array<int,3>& d, int i, int j, int k,
@@ -126,15 +139,61 @@ inline std::size_t zIndex(const std::array<int,3>& d, int i, int j, int k,
     return (2*i + ci) + 2*nx*(2*j + cj) + 4*nx*ny*(2*std::size_t(k) + ck);
 }
 
-inline std::vector<double> widths(const Padding& p)
+/// The fewest cells, starting at `first` and growing by at most `growth`, that fill `size`.
+inline int gradedCells(double first, double growth, double size)
+{
+    if (!(first > 0.0) || !(size > first)) {
+        return 1;
+    }
+    if (!(growth > 1.0 + 1e-12)) {
+        return static_cast<int>(std::ceil(size/first - 1e-9));
+    }
+    return std::max(1, static_cast<int>(std::ceil(std::log1p(size*(growth - 1.0)/first)
+                                                  / std::log(growth) - 1e-9)));
+}
+
+/// The ratio g with first*(1 + g + ... + g^(n-1)) = size.
+inline double gradedGrowth(double first, int n, double size)
+{
+    if (n < 2 || !(first > 0.0) || !(size > 0.0)) {
+        return 1.0;
+    }
+    const auto total = [first, n](double g) {
+        double s = 0.0, w = 1.0;
+        for (int m = 0; m < n; ++m) {
+            s += w;
+            w *= g;
+        }
+        return first*s;
+    };
+    double lo = 1e-6, hi = 1.0;
+    if (total(lo) >= size) {
+        return lo;
+    }
+    while (total(hi) < size) {
+        hi *= 2.0;
+    }
+    for (int it = 0; it < 200; ++it) {
+        const double mid = 0.5*(lo + hi);
+        (total(mid) < size ? lo : hi) = mid;
+    }
+    return 0.5*(lo + hi);
+}
+
+/// Cell fractions of the padding on `side` (0 low, 1 high), the first next to the box.
+inline std::vector<double> widths(const Padding& p, int side = 0)
 {
     std::vector<double> w(p.cells);
     if (p.cells == 0) {
         return w;
     }
+    double g = p.growth;
+    if (p.first[side] > 0.0) {
+        g = gradedGrowth(p.first[side], p.cells, std::isnan(p.reference) ? p.size : p.reference);
+    }
     double sum = 0.0;
     for (int m = 0; m < p.cells; ++m) {
-        w[m] = std::pow(p.growth, m);
+        w[m] = std::pow(g, m);
         sum += w[m];
     }
     for (auto& x : w) {
@@ -432,17 +491,19 @@ inline std::array<double,2> pillarAt(const double* c, double z, const double* be
 inline Grdecl padLateral(const Grdecl& in, int axis, const Padding& pad,
                          double zlo, double zhi)
 {
-    const auto frac = widths(pad);
+    const std::array<std::vector<double>,2> frac{widths(pad, 0), widths(pad, 1)};
     const int n = pad.cells;
     const auto& d = in.dims;
     Grdecl out;
     out.dims = d;
     out.dims[axis] += 2*n;
 
-    // Distance of new pillar q (outside the box) from the boundary pillar.
-    std::vector<double> dist(n + 1, 0.0);
-    for (int m = 0; m < n; ++m) {
-        dist[m + 1] = dist[m] + frac[m]*pad.size;
+    // Distance of new pillar q (outside the box) from the boundary pillar, per side.
+    std::array<std::vector<double>,2> dist{std::vector<double>(n + 1, 0.0), std::vector<double>(n + 1, 0.0)};
+    for (int side = 0; side < 2; ++side) {
+        for (int m = 0; m < n; ++m) {
+            dist[side][m + 1] = dist[side][m] + frac[side][m]*pad.size;
+        }
     }
 
     double zref = 0.0;
@@ -534,11 +595,11 @@ inline Grdecl padLateral(const Grdecl& in, int axis, const Padding& pad,
         double shift = 0.0;
         std::array<int,2> inner = s;
         if (s[axis] < 0) {
-            shift = dist[-s[axis]];
+            shift = dist[0][-s[axis]];
             s[axis] = 0;
             inner = s; inner[axis] = 1;
         } else if (s[axis] > d[axis]) {
-            shift = dist[s[axis] - d[axis]];
+            shift = dist[1][s[axis] - d[axis]];
             s[axis] = d[axis];
             inner = s; inner[axis] = d[axis] - 1;
         }
@@ -603,6 +664,36 @@ inline Grdecl padLateral(const Grdecl& in, int axis, const Padding& pad,
     return out;
 }
 
+/// Per pillar, the shallowest box top and deepest box bottom of the columns
+/// around it, where the shared padding layers start. Only the first padding
+/// layer follows each column; the layers beyond it are shared by all columns at
+/// a pillar, so faults stop there. A pillar bent above (below) the box bends
+/// where its shared layers start, so no cell has a kinked edge.
+inline std::pair<std::vector<double>, std::vector<double>> paddingSurfaces(const Grdecl& in)
+{
+    const auto& d = in.dims;
+    const int px = d[0] + 1, py = d[1] + 1;
+    std::vector<double> topP(px*py, std::numeric_limits<double>::max());
+    std::vector<double> botP(px*py, std::numeric_limits<double>::lowest());
+    for (int j = 0; j < d[1]; ++j)
+    for (int i = 0; i < d[0]; ++i)
+    for (int ci = 0; ci < 2; ++ci)
+    for (int cj = 0; cj < 2; ++cj) {
+        const int p = (i + ci) + px*(j + cj);
+        topP[p] = std::min(topP[p], in.zcorn[zIndex(d, i, j, 0, ci, cj, 0)]);
+        botP[p] = std::max(botP[p], in.zcorn[zIndex(d, i, j, d[2] - 1, ci, cj, 1)]);
+    }
+    for (std::size_t p = 0; p < topP.size() && !in.bend.empty(); ++p) {
+        if (!std::isnan(in.bend[2*p])) {
+            topP[p] = std::min(topP[p], in.bend[2*p]);
+        }
+        if (!std::isnan(in.bend[2*p + 1])) {
+            botP[p] = std::max(botP[p], in.bend[2*p + 1]);
+        }
+    }
+    return {topP, botP};
+}
+
 /// Layers above and below that follow the box's top and bottom surfaces.
 inline Grdecl padVertical(const Grdecl& in, const Padding& top, const Padding& bottom)
 {
@@ -625,30 +716,9 @@ inline Grdecl padVertical(const Grdecl& in, const Padding& top, const Padding& b
         return t;
     };
 
-    // Per pillar, the shallowest box top and deepest box bottom of the columns
-    // around it. Only the first padding layer follows each column; the layers
-    // beyond it are shared by all columns at a pillar, so faults stop there.
-    const int px = d[0] + 1, py = d[1] + 1;
-    std::vector<double> topP(px*py, std::numeric_limits<double>::max());
-    std::vector<double> botP(px*py, std::numeric_limits<double>::lowest());
-    for (int j = 0; j < d[1]; ++j)
-    for (int i = 0; i < d[0]; ++i)
-    for (int ci = 0; ci < 2; ++ci)
-    for (int cj = 0; cj < 2; ++cj) {
-        const int p = (i + ci) + px*(j + cj);
-        topP[p] = std::min(topP[p], in.zcorn[zIndex(d, i, j, 0, ci, cj, 0)]);
-        botP[p] = std::max(botP[p], in.zcorn[zIndex(d, i, j, d[2] - 1, ci, cj, 1)]);
-    }
-    // A pillar bent above (below) the box bends where its shared layers start, so
-    // no cell has a kinked edge.
-    for (std::size_t p = 0; p < topP.size() && !in.bend.empty(); ++p) {
-        if (!std::isnan(in.bend[2*p])) {
-            topP[p] = std::min(topP[p], in.bend[2*p]);
-        }
-        if (!std::isnan(in.bend[2*p + 1])) {
-            botP[p] = std::max(botP[p], in.bend[2*p + 1]);
-        }
-    }
+    const int px = d[0] + 1;
+    auto [topP, botP] = paddingSurfaces(in);
+
     // Boundaries of the shared layers at each pillar: z[m] is the far side of layer m.
     const auto shared = [&](const std::vector<double>& surf, const Padding& pad,
                             const std::vector<double>& f, bool up) {
@@ -897,7 +967,7 @@ inline int evenBends(Grdecl& g)
 
 /// Columns whose four pillars, taken at the column's own depths, do not keep
 /// the orientation they have at the column's mid-depth.
-inline int foldedColumns(const Grdecl& g)
+inline int foldedColumns(const Grdecl& g, std::vector<std::array<int,2>>* at = nullptr)
 {
     const auto& d = g.dims;
     int folded = 0;
@@ -910,7 +980,12 @@ inline int foldedColumns(const Grdecl& g)
             zmin = std::min(zmin, z);
             zmax = std::max(zmax, z);
         }
-        folded += columnFolds(g, i, j, zmin, zmax, 0.5*(zmin + zmax));
+        if (columnFolds(g, i, j, zmin, zmax, 0.5*(zmin + zmax))) {
+            ++folded;
+            if (at != nullptr && at->size() < 10) {
+                at->push_back({i, j});
+            }
+        }
     }
     return folded;
 }
@@ -927,21 +1002,55 @@ inline Result build(const Grdecl& deck, const Spec& spec)
         r.limited = limitBendSteps(r.grid);
         r.evened = evenBends(r.grid);
     }
-    if (spec.lateral.cells > 0) {
+    // Graded padding: as many cells as a first cell of `first` growing by at most
+    // `growth` needs; vertically over the median distance from the shared layers' start.
+    std::array<Padding,2> lateral{spec.lateral, spec.lateral};
+    for (int a = 0; a < 2; ++a) {
+        const double lo = spec.lateralFirst[2*a], hi = spec.lateralFirst[2*a + 1];
+        if (lo > 0.0 && hi > 0.0) {
+            lateral[a].first = {lo, hi};
+            lateral[a].cells = std::max(gradedCells(lo, spec.lateral.growth, spec.lateral.size),
+                                        gradedCells(hi, spec.lateral.growth, spec.lateral.size));
+        }
+    }
+    Padding top = spec.top, bottom = spec.bottom;
+    if (top.first[0] > 0.0 || bottom.first[0] > 0.0) {
+        const auto [topP, botP] = paddingSurfaces(r.grid);
+        const auto median = [](std::vector<double> v) {
+            std::nth_element(v.begin(), v.begin() + v.size()/2, v.end());
+            return v[v.size()/2];
+        };
+        const int heal = r.grid.bend.empty() ? 0 : 1;
+        for (auto* pad : {&top, &bottom}) {
+            if (!(pad->first[0] > 0.0)) {
+                continue;
+            }
+            const bool up = pad == &top;
+            std::vector<double> t;
+            for (const double z : up ? topP : botP) {
+                t.push_back(std::isnan(pad->depth) ? pad->size : (up ? z - pad->depth : pad->depth - z));
+            }
+            pad->reference = median(t);
+            const int n = gradedCells(pad->first[0], pad->growth, pad->reference);
+            pad->cells = n + (n > 0 ? heal : 0);
+        }
+    }
+    if (lateral[0].cells > 0 || lateral[1].cells > 0) {
         // Depth range of the finished grid, which the vertical pillars must clear.
         const auto [bmin, bmax] = std::minmax_element(r.grid.zcorn.begin(), r.grid.zcorn.end());
         const auto reach = [](const Padding& p, double z, double sign) {
             return p.cells == 0 ? z : (std::isnan(p.depth) ? z + sign*p.size : p.depth);
         };
-        const double zlo = reach(spec.top, *bmin, -1.0), zhi = reach(spec.bottom, *bmax, 1.0);
-        r.grid = padLateral(r.grid, 0, spec.lateral, zlo, zhi);
-        r.grid = padLateral(r.grid, 1, spec.lateral, zlo, zhi);
+        const double zlo = reach(top, *bmin, -1.0), zhi = reach(bottom, *bmax, 1.0);
+        r.grid = padLateral(r.grid, 0, lateral[0], zlo, zhi);
+        r.grid = padLateral(r.grid, 1, lateral[1], zlo, zhi);
     }
-    if (spec.top.cells > 0 || spec.bottom.cells > 0) {
-        r.grid = padVertical(r.grid, spec.top, spec.bottom);
+    if (top.cells > 0 || bottom.cells > 0) {
+        r.grid = padVertical(r.grid, top, bottom);
     }
-    r.origin = {spec.lateral.cells, spec.lateral.cells, spec.top.cells};
-    r.folded = foldedColumns(r.grid);
+    r.origin = {lateral[0].cells, lateral[1].cells, top.cells};
+    r.paddingCells = {lateral[0].cells, lateral[1].cells, top.cells, bottom.cells};
+    r.folded = foldedColumns(r.grid, &r.foldedAt);
     return r;
 }
 
@@ -1016,6 +1125,28 @@ inline Spec readSpec(const std::string& file, const std::array<int,3>& deckDims)
             p.verticalPillars = tree.get<bool>(name + ".vertical_pillars", false);
             p.sideDirection = tree.get<bool>(name + ".side_direction", false);
         }
+        // "first": the cell next to the box [m]; laterally one number or I-, I+, J-, J+.
+        // It sets the number of cells, so "cells" is not needed.
+        std::array<double,4> first;
+        first.fill(std::numeric_limits<double>::quiet_NaN());
+        if (const auto list = tree.get_child_items_as_vector<double>(name + ".first"); list && !list->empty()) {
+            if (vertical || list->size() != 4) {
+                OPM_THROW(std::runtime_error, "Mechanics sector: \"" + name + ".first\" is one number"
+                          + (vertical ? "" : " or four (I-, I+, J-, J+)"));
+            }
+            std::copy(list->begin(), list->end(), first.begin());
+        } else if (tree.get_child_optional(name + ".first")) {
+            first.fill(tree.get<double>(name + ".first"));
+        }
+        if (!std::isnan(first[0])) {
+            if (!std::all_of(first.begin(), first.end(), [](double f) { return f > 0.0; })
+                || !(p.growth >= 1.0) || (!(p.size > 0.0) && std::isnan(p.depth))) {
+                OPM_THROW(std::runtime_error, "Mechanics sector: bad \"" + name + ".first\" padding: "
+                          "positive sizes, growth >= 1 and a " + (vertical ? "thickness or depth" : "width"));
+            }
+            p.cells = 1;    // resolved by build()
+            p.first = {first[0], vertical ? first[0] : first[1]};
+        }
         if (p.cells < 0 || !(p.growth > 0.0)
             || (p.cells > 0 && !(p.size > 0.0) && std::isnan(p.depth))) {
             OPM_THROW(std::runtime_error, "Mechanics sector: bad \"" + name + "\" padding");
@@ -1023,6 +1154,14 @@ inline Spec readSpec(const std::string& file, const std::array<int,3>& deckDims)
         return p;
     };
     spec.lateral = padding("lateral", false);
+    if (spec.lateral.first[0] > 0.0) {
+        std::array<double,4> f;
+        f.fill(spec.lateral.first[0]);
+        if (const auto list = tree.get_child_items_as_vector<double>("lateral.first"); list && list->size() == 4) {
+            std::copy(list->begin(), list->end(), f.begin());
+        }
+        spec.lateralFirst = f;
+    }
     spec.top = padding("top", true);
     spec.bottom = padding("bottom", true);
     return spec;

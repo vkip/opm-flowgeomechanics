@@ -70,6 +70,15 @@ if left out) and padded around it:
 - `"bottom"`: over `thickness`, or down to `depth`;
 - cell sizes grow by `growth` away from the box.
 
+`"first"` instead of `"cells"` grades the padding from the box's scale: the cell next to
+the box is `first` metres, laterally one number or four (I-, I+, J-, J+), and the number of
+cells is the fewest that fill the padding with ratios of at most `growth`. Each side then
+grows by the ratio that fills it exactly; vertically with `depth`, over the median distance
+of the columns, so the first layer varies a little with each column's distance. The run logs
+the number of padding layers. For example
+`"lateral":{"width":4000,"first":[25,200,100,100],"growth":1.4}` or
+`"top":{"depth":370,"first":3,"growth":1.4}`.
+
 With `"vertical_pillars": true` in `"lateral"`, the padding pillars are vertical instead of
 parallel to the box's boundary pillars. The first one clears the slanted boundary pillar by
 the first cell's width at every depth of the grid, so padding pillars never cross. Pillars

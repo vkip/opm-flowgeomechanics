@@ -20,6 +20,7 @@
 #include <config.h>
 #include <opm/geomech/MechSector.hpp>
 
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -223,6 +224,104 @@ void firstPaddingLayerEndsAtTheBend()
     require(r.folded == 0, "no column folds");
     std::cout << "first padding layer ends at the bend\n";
 }
+// "first": the padding cell next to the box has that size on each side, the
+// cells grow by at most "growth", and the padding still ends at its width or depth.
+void gradedPaddingStartsAtFirst()
+{
+    Grdecl deck;
+    deck.dims = {2, 2, 1};
+    for (int j = 0; j <= 2; ++j)
+    for (int i = 0; i <= 2; ++i) {
+        const double x = 100.0*i, y = 100.0*j;
+        deck.coord.insert(deck.coord.end(), {x, y, 0.0, x, y, 3000.0});
+    }
+    deck.zcorn.resize(8*4);
+    for (std::size_t c = 0; c < deck.zcorn.size(); ++c) {
+        deck.zcorn[c] = c < 16 ? 1000.0 : 1100.0;
+    }
+    Spec spec;
+    spec.box = {0, 2, 0, 2, 0, 1};
+    spec.lateral.size = 1000.0;
+    spec.lateral.growth = 1.5;
+    spec.lateral.cells = 1;
+    spec.lateralFirst = {10.0, 20.0, 100.0, 100.0};
+    spec.top.first = {5.0, 5.0};
+    spec.top.depth = 370.0;
+    spec.top.growth = 1.5;
+    spec.top.cells = 1;
+    spec.bottom.first = {5.0, 5.0};
+    spec.bottom.size = 400.0;
+    spec.bottom.growth = 1.5;
+    spec.bottom.cells = 1;
+    const auto r = build(deck, spec);
+    const auto& g = r.grid;
+    const auto [ni, nj, nt, nb] = r.paddingCells;
+    require(ni == gradedCells(10.0, 1.5, 1000.0) && nj == gradedCells(100.0, 1.5, 1000.0)
+            && nt == gradedCells(5.0, 1.5, 630.0) && nb == gradedCells(5.0, 1.5, 400.0),
+            "the fewest cells that start at first and grow by at most growth");
+    require(g.dims[0] == 2 + 2*ni && g.dims[1] == 2 + 2*nj && g.dims[2] == 1 + nt + nb,
+            "the padded dimensions");
+    const int px = g.dims[0] + 1;
+    const auto x = [&](int pi) { return g.coord[6*pi]; };
+    const auto y = [&](int pj) { return g.coord[6*(px*pj) + 1]; };
+    const auto sizes = [](const std::vector<double>& b) {    // b from the box outwards
+        std::vector<double> w;
+        for (std::size_t m = 1; m < b.size(); ++m) {
+            w.push_back(std::abs(b[m] - b[m - 1]));
+        }
+        return w;
+    };
+    const auto check = [](const std::vector<double>& w, double first, double total, const std::string& what) {
+        require(std::abs(w.front() - first) < 1e-6*total, what + ": the first cell has size first");
+        double sum = 0.0;
+        for (std::size_t m = 0; m < w.size(); ++m) {
+            sum += w[m];
+            require(m == 0 || w[m] <= 1.5*w[m - 1]*(1.0 + 1e-9), what + ": growth at most 1.5");
+        }
+        require(std::abs(sum - total) < 1e-6*total, what + ": fills the padding");
+    };
+    std::vector<double> lo, hi, south;
+    for (int m = 0; m <= ni; ++m) {
+        lo.push_back(x(ni - m));
+        hi.push_back(x(ni + 2 + m));
+    }
+    for (int m = 0; m <= nj; ++m) {
+        south.push_back(y(nj - m));
+    }
+    check(sizes(lo), 10.0, 1000.0, "I-");
+    check(sizes(hi), 20.0, 1000.0, "I+");
+    check(sizes(south), 100.0, 1000.0, "J-");
+    std::vector<double> up, down;
+    for (int k = nt; k >= 0; --k) {
+        up.push_back(g.zcorn[zIndex(g.dims, ni, nj, std::max(k - 1, 0), 0, 0, k > 0 ? 1 : 0)]);
+    }
+    for (int k = nt + 1; k <= nt + 1 + nb; ++k) {
+        down.push_back(g.zcorn[zIndex(g.dims, ni, nj, k - 1, 0, 0, 1)]);
+    }
+    check(sizes(up), 5.0, 630.0, "top");
+    check(sizes(down), 5.0, 400.0, "bottom");
+
+    const auto file = std::filesystem::temp_directory_path()
+        / ("test_mech_sector_graded_" + std::to_string(::getpid()) + ".json");
+    const auto read = [&file](const std::string& json) {
+        std::ofstream(file) << json;
+        return readSpec(file.string(), {1, 1, 1});
+    };
+    const auto one = read(R"({"lateral": {"width": 1000, "first": 50, "growth": 1.4},
+                              "top": {"depth": 370, "first": 3, "growth": 1.4}})");
+    const auto four = read(R"({"lateral": {"width": 1000, "first": [10, 20, 30, 40], "growth": 1.4}})");
+    bool refused = false;
+    try {
+        read(R"({"top": {"depth": 370, "first": [3, 4]}})");
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    std::filesystem::remove(file);
+    require(one.lateralFirst == std::array<double,4>{50.0, 50.0, 50.0, 50.0} && one.top.first[0] == 3.0
+            && four.lateralFirst == std::array<double,4>{10.0, 20.0, 30.0, 40.0} && refused,
+            "first is read: one number, or four laterally");
+    std::cout << "graded padding starts at first\n";
+}
 } // namespace
 
 int main()
@@ -234,6 +333,7 @@ int main()
         specReadsInactiveColumns();
         bendStepsAreLimited();
         firstPaddingLayerEndsAtTheBend();
+        gradedPaddingStartsAtFirst();
     } catch (const std::exception& e) {
         std::cerr << "FAILED: " << e.what() << "\n";
         return 1;

@@ -663,6 +663,9 @@ public:
            << " at (" << b[0] + 1 << "," << b[2] + 1 << "," << b[4] + 1 << "), padded to "
            << g.dims[0] << "x" << g.dims[1] << "x" << g.dims[2] << "; " << padding
            << " padding cells" << (parallel ? " on rank 0" : "");
+        const auto& pc = built.paddingCells;
+        os << " (padding layers: " << pc[0] << " in I, " << pc[1] << " in J each side, "
+           << pc[2] << " top, " << pc[3] << " bottom)";
         if (spec.straighten) {
             os << "; pillars straightened, corners moved up to " << built.moved << " m";
         }
@@ -677,9 +680,14 @@ public:
         }
         OpmLog::info(os.str());
         if (built.folded > 0) {
+            std::string where;
+            for (const auto& [i, j] : built.foldedAt) {
+                where += " (" + std::to_string(i + 1) + "," + std::to_string(j + 1) + ")";
+            }
             OpmLog::warning("Mechanics sector: " + std::to_string(built.folded) + " of "
                             + std::to_string(g.dims[0]*g.dims[1]) + " columns have pillars that "
-                            "cross or fold within their depths");
+                            "cross or fold within their depths, at (I,J) of the mechanics grid" + where
+                            + (built.folded > static_cast<int>(built.foldedAt.size()) ? " ..." : ""));
         }
 
         if (!spec.dump.empty() && parallel) {
