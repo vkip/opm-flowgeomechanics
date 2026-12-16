@@ -1796,6 +1796,13 @@ namespace Opm{
                 for (std::size_t vi = 0; vi < nv; ++vi) {
                     por[vi] /= std::max(count[vi], 1.0);
                 }
+                // Grid vertices no cell uses are not written and have nothing to gather.
+                missing = 0;
+                for (const auto& v : vertices(gg)) {
+                    const auto vi = gg.indexSet().index(v);
+                    const auto x = v.geometry().corner(0);
+                    missing += count[vi] > 0.0 && vertexAt.find(key(x[0], x[1], x[2])) == vertexAt.end();
+                }
                 if (found != nc || missing > 0) {
                     OpmLog::warning("Mechanics grid VTK: " + std::to_string(nc - found) + " cells and "
                                     + std::to_string(missing) + " nodes not gathered; written as 0");
