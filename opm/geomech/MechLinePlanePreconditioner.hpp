@@ -177,16 +177,30 @@ private:
                     owned_[int(index.local().local()) / 3] = 0;
         }
         where_.assign(3 * nn, -1);
-        makeParts(nn);
-        addLines(nn);
-        std::size_t lines = blocks_.size();
-        addPlanes(nn);
-        if (blockParts(nn)) {
-            blocks_.clear();
-            max_band_ = 0;
+        // A block failing on one rank must fail on all, or the others wait in
+        // the collectives below while it moves on.
+        std::size_t lines = 0;
+        std::string failure;
+        try {
+            makeParts(nn);
             addLines(nn);
             lines = blocks_.size();
             addPlanes(nn);
+            if (blockParts(nn)) {
+                blocks_.clear();
+                max_band_ = 0;
+                addLines(nn);
+                lines = blocks_.size();
+                addPlanes(nn);
+            }
+        } catch (const std::exception& e) {
+            failure = e.what();
+        }
+        if (comm_.communicator().max(int(!failure.empty())) > 0) {
+            const std::string message = failure.empty()
+                ? std::string("mech_lines: setup failed on another rank")
+                : failure + " (rank " + std::to_string(comm_.communicator().rank()) + ")";
+            OPM_THROW(std::runtime_error, message);
         }
         r_.resize(M_.N());
         c_.resize(M_.N());
