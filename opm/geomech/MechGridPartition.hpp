@@ -26,6 +26,7 @@
 #include <opm/grid/CpGrid.hpp>
 #include <opm/input/eclipse/Schedule/Schedule.hpp>
 #include <opm/input/eclipse/Schedule/ScheduleState.hpp>
+#include <opm/input/eclipse/EclipseState/Grid/LgrCollection.hpp>
 #include <opm/input/eclipse/Schedule/Well/Connection.hpp>
 #include <opm/input/eclipse/Schedule/Well/Well.hpp>
 #include <opm/input/eclipse/Schedule/Well/WellConnections.hpp>
@@ -241,15 +242,32 @@ public:
         std::vector<std::array<int,2>> ij; // deck columns of its connections, zero-based
         bool fracturing = false;           // has WSEED at some report step
     };
-    static void capture(const Schedule& schedule)
+    /// With `lgrs`, a connection in an LGR counts by its level-zero column, and the
+    /// LGR boxes are kept for the partition (a refined box must lie on one rank).
+    static void capture(const Schedule& schedule, const LgrCollection* lgrs = nullptr)
     {
         auto& wells = instance();
         wells.clear();
+        auto& boxes = lgrBoxes();
+        boxes.clear();
+        if (lgrs != nullptr) {
+            for (std::size_t l = 0; l < lgrs->size(); ++l) {
+                const auto& b = lgrs->getLgr(l);
+                boxes.push_back({b.I1(), b.I2(), b.J1(), b.J2()});
+            }
+        }
         for (const auto& well : schedule.getWellsatEnd()) {
             Well w;
             for (const auto& c : well.getConnections()) {
-                if (c.get_lgr_level() <= 0) {
+                const int level = c.get_lgr_level();
+                if (level <= 0) {
                     w.ij.push_back({c.getI(), c.getJ()});
+                } else if (lgrs != nullptr && static_cast<std::size_t>(level) <= lgrs->size()) {
+                    // LGR numbers follow the input order, 0 being the global grid.
+                    const auto& b = lgrs->getLgr(level - 1);
+                    const int fx = b.NX() / (b.I2() + 1 - b.I1());
+                    const int fy = b.NY() / (b.J2() + 1 - b.J1());
+                    w.ij.push_back({b.I1() + c.getI() / fx, b.J1() + c.getJ() / fy});
                 }
             }
             for (std::size_t step = 0; step < schedule.size() && !w.fracturing; ++step) {
@@ -259,6 +277,12 @@ public:
         }
     }
     static const std::vector<Well>& get() { return instance(); }
+    /// The LGR boxes, I1 I2 J1 J2 zero-based and inclusive.
+    static std::vector<std::array<int,4>>& lgrBoxes()
+    {
+        static std::vector<std::array<int,4>> boxes;
+        return boxes;
+    }
 
 private:
     static std::vector<Well>& instance()

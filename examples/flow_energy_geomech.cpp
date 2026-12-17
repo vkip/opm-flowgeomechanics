@@ -63,7 +63,8 @@ struct GeoMechMain : public Opm::Main
         if (this->initialize_<TypeTag>(exitCode)) {
             this->setupVanguard();
             if (const auto& schedule = Opm::FlowGenericVanguard::modelParams_.eclSchedule_) {
-                Opm::MechPartition::SectorWells::capture(*schedule);
+                const auto& state = Opm::FlowGenericVanguard::modelParams_.eclState_;
+                Opm::MechPartition::SectorWells::capture(*schedule, state ? &state->getLgrs() : nullptr);
             }
             return Opm::flowMain<TypeTag>(argc_, argv_, outputCout_, outputFiles_);
         }

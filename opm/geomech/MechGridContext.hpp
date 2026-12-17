@@ -1773,6 +1773,28 @@ inline std::vector<int> sectorFlowPartition(const Dune::CpGrid& grid, const std:
             column[c] = rank;
         }
     }
+    // A refined box must lie on one rank, its overlap included: the boxes and a ring
+    // of one column around them go to the rank of the first, after the well zones (so
+    // a well's LGR stays with its well).
+    const auto& boxes = SectorWells::lgrBoxes();
+    if (!boxes.empty()) {
+        std::vector<int> cols;
+        for (const auto& b : boxes) {
+            for (int j = b[2] - 1; j <= b[3] + 1; ++j) {
+                for (int i = b[0] - 1; i <= b[1] + 1; ++i) {
+                    if (i >= 0 && j >= 0 && i < dd[0] && j < dd[1]) {
+                        cols.push_back(MechGridContext::sectorColumnOfDeck(s, i, j));
+                    }
+                }
+            }
+        }
+        const auto& b0 = boxes.front();
+        const int rank = column[MechGridContext::sectorColumnOfDeck(s, b0[0], b0[2])];
+        for (const int c : cols) {
+            zoneColumns += column[c] != rank;
+            column[c] = rank;
+        }
+    }
     std::vector<int> part(grid.globalCell().size());
     std::vector<double> flowCells(ranks, 0.0), mechCells(ranks, 0.0);
     for (std::size_t f = 0; f < part.size(); ++f) {
@@ -1786,7 +1808,7 @@ inline std::vector<int> sectorFlowPartition(const Dune::CpGrid& grid, const std:
     }
     std::ostringstream os;
     os << "Mechanics sector partition by " << d[0]*d[1] << " columns (" << zoneColumns
-       << " moved to keep wells and fracture zones whole); mechanics / flow cells per rank:";
+       << " moved to keep wells, fracture zones and LGR boxes whole); mechanics / flow cells per rank:";
     for (int r = 0; r < ranks; ++r) {
         os << " " << mechCells[r] << "/" << flowCells[r];
     }
